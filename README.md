@@ -264,7 +264,8 @@ Under tight memory limits (`--max-memory 100KB` with 50,000 requests), memory us
 | :---: |
 
 **GitHub Profile**: [@jitesh2907](https://github.com/jitesh2907)  
-**Project Repository**: [Custom-In-Memory-Key-Value-Store-main](https://github.com/jitesh2907/Custom-In-Memory-Key-Value-Store-main)
+**Project Repository**: [Custom-In-Memory-Key-Value-Store-main](https://github.com/jitesh2907/Custom-In-Memory-Key-Value-Store-main)  
+**Contributors Graph**: [Insights & Analytics](https://github.com/jitesh2907/Custom-In-Memory-Key-Value-Store-main/graphs/contributors)
 
 </div>
 
