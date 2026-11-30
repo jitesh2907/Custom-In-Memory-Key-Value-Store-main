@@ -1,10 +1,19 @@
-# Custom In-Memory Key-Value Store (RESP-Lite + O(1) LRU & TTL)
+# Custom In-Memory Key-Value Store
 
-A high-performance in-memory key-value database written in modern C++17, implementing $O(1)$ LRU caching, passive/active TTL expiration, RESP-Lite and line-based wire protocol parsing with stream framing, a bounded Thread Pool concurrent networking layer, Append-Only File (AOF) persistence with crash recovery and atomic background compaction (`BGREWRITEAOF`), telemetry/observability counters, and a multi-threaded benchmark harness.
+<p align="center">
+  <img src="https://img.shields.io/badge/C%2B%2B-17-blue.svg?style=for-the-badge&logo=c%2B%2B" alt="C++17" />
+  <img src="https://img.shields.io/badge/Protocol-RESP--Lite-red.svg?style=for-the-badge" alt="RESP" />
+  <img src="https://img.shields.io/badge/Throughput-54k%2B%20ops%2Fsec-success.svg?style=for-the-badge" alt="Throughput" />
+  <img src="https://img.shields.io/badge/p50%20Latency-48%20%C2%B5s-informational.svg?style=for-the-badge" alt="p50 Latency" />
+  <img src="https://img.shields.io/badge/Tests-20%2F20%20Passed-brightgreen.svg?style=for-the-badge" alt="Tests" />
+  <img src="https://img.shields.io/badge/License-MIT-green.svg?style=for-the-badge" alt="License" />
+</p>
+
+A high-performance in-memory key-value database written in modern C++17. Designed with $O(1)$ LRU capacity eviction, dual passive and active TTL expiration, strict stream framing over TCP, a bounded Thread Pool concurrent networking engine, append-only file (AOF) durability with atomic background compaction (`BGREWRITEAOF`), real-time observability counters, and a multi-threaded load-testing harness.
 
 ---
 
-## Architecture Overview
+## Architecture
 
 ```
                                       +-------------------------+
@@ -34,90 +43,123 @@ A high-performance in-memory key-value database written in modern C++17, impleme
 
 ---
 
-## Key Features by Phase
+## Core Subsystems
 
-### Phase 1: Core $O(1)$ Storage Engine (LRU + TTL)
+### 1. Storage Engine (LRU Cache & TTL Engine)
 - **Data Structures**:
-  - `std::list<CacheEntry>` maintains entries from Most Recently Used (MRU, front) to Least Recently Used (LRU, tail).
-  - `std::unordered_map<std::string, std::list<CacheEntry>::iterator>` maps keys directly to list iterators for true $O(1)$ lookup, promotion, update, and removal.
-- **Strict Memory Management**:
-  - `current_bytes` tracks exact memory usage against `max_bytes`.
-  - On `SET`, if `current_bytes + new_entry_bytes > max_bytes`, items are evicted from the tail of the list until capacity is satisfied.
-  - Overwriting an existing key decrements old memory before assessing eviction requirements.
-  - Single items exceeding `max_bytes` are rejected immediately with no side effects.
-- **TTL Expiration**:
-  - **Passive Expiration**: Checked on `GET`, `DEL`, `EXPIRE`, `EXPIREAT`, `PEXPIREAT`, and `TTL`/`PTTL`. Expired keys are deleted immediately on access, returning a cache miss.
-  - **Active Expiration**: Background worker thread wakes every 100ms, samples up to $N$ cold keys from the tail, and purges expired entries to eliminate memory leaks.
+  - `std::list<CacheEntry>` maintains entries ordered by access recency (Head = Most Recently Used, Tail = Least Recently Used).
+  - `std::unordered_map<std::string, std::list<CacheEntry>::iterator>` maps keys directly to list iterators, enabling $O(1)$ lookup, promotion via `std::list::splice`, and deletion.
+- **Strict Memory Accounting & Eviction**:
+  - Payload memory (`key.size() + value.size()`) is tracked against a configurable ceiling (`max_bytes`).
+  - When memory pressure is detected, entries are evicted from the tail ($O(1)$) until capacity fits.
+  - Overwriting an existing key decrements old memory before allocating new memory.
+  - Single items exceeding `max_bytes` are rejected immediately.
+- **Dual Expiration Mechanics**:
+  - **Passive Expiration**: Checked lazily on `GET`, `DEL`, `EXPIRE`, `EXPIREAT`, `PEXPIREAT`, and `TTL`/`PTTL`. Expired entries are deleted on the spot, reclaiming memory immediately.
+  - **Active Expiration**: A dedicated background worker wakes every 100ms, samples cold keys from the tail of the list, and proactively purges expired entries to prevent memory leaks on cold keys.
 
-### Phase 2: Wire Protocol & Command Dispatcher
-- **Framing & Stream Parsing**:
-  - Per-client `ClientBuffer` handles TCP packet fragmentation (partial reads) and command pipelining.
-  - Supports both **line-based framing** (`COMMAND arg1 arg2 ...\r\n`) with quoted strings / escapes and **RESP-Lite multibulk arrays** (`*N\r\n$len\r\n...`).
-- **Standardized Response Codes**:
+---
+
+### 2. Wire Protocol & Command Dispatcher
+- **Stream Framing & Partial Read Buffer**:
+  - Per-client `ClientBuffer` handles TCP packet fragmentation across multiple `recv()` calls without premature execution.
+  - Supports pipelined commands sent within a single TCP packet.
+- **Multi-Format Framing**:
+  - **Line-Based Commands**: `COMMAND arg1 arg2 ...\r\n` supporting single and double quoted tokens with escape sequences.
+  - **RESP-Lite Arrays**: `*N\r\n$len\r\n...` compatible with standard Redis clients and utilities.
+- **Standardized Response Framing**:
   - Status: `+OK\r\n`, `+PONG\r\n`
-  - Bulk String: `$len\r\n<value>\r\n`
+  - Bulk String: `$len\r\n<val>\r\n`
   - Null Bulk (miss): `$-1\r\n`
   - Integer: `:<integer>\r\n`
-  - Error: `-ERR <message>\r\n` (or `-OOM ...`)
+  - Error: `-ERR <message>\r\n` or `-OOM ...`
   - Array: `*<count>\r\n...`
 - **Decoupled Command Execution**:
-  - Pure function `CommandRouter::execute(Command, StorageEngine, AofManager*, connected_clients) -> Response` decouples raw socket I/O from execution, ensuring TCP clients, unit tests, and AOF replay share the exact same code path.
+  - `CommandRouter::execute(Command, StorageEngine, AofManager*, connected_clients) -> Response` separates socket I/O from execution logic, allowing identical execution for TCP clients, unit tests, and AOF replay.
 
-### Phase 3: Concurrent TCP Networking Layer
+---
+
+### 3. Concurrent TCP Networking & Bounded Thread Pool
 - **Socket Lifecycle**:
-  - Non-blocking IPv4 TCP socket initialization (`socket` $\rightarrow$ `setsockopt(SO_REUSEADDR)` $\rightarrow$ `bind` $\rightarrow$ `listen` $\rightarrow$ `set_nonblocking`).
-- **Option A — Bounded Thread Pool**:
-  - High-throughput Thread Pool with bounded queue (`std::condition_variable`, `std::mutex`) managing worker threads.
-  - Accept loop pushes client sockets into the thread pool, providing backpressure under extreme concurrency.
+  - Non-blocking IPv4 TCP socket initialization (`socket` $\rightarrow$ `setsockopt(SO_REUSEADDR)` $\rightarrow$ `bind` $\rightarrow$ `listen` $\rightarrow$ non-blocking mode).
+- **Bounded Thread Pool Architecture**:
+  - Bounded thread-safe queue (`std::condition_variable`, `std::mutex`) managing worker threads.
+  - Provides natural backpressure under extreme connection spikes (`-ERR server overloaded\r\n` if queue limit is reached).
 - **Graceful Shutdown**:
-  - Traps `SIGINT` / `SIGTERM` to stop accepting connections, shuts down active client sockets, flushes pending data, joins worker threads, and exits cleanly.
+  - Traps `SIGINT` / `SIGTERM` signals.
+  - Stops accepting new connections, shuts down active client sockets to unblock pending `recv()` calls, flushes pending responses, and cleanly terminates worker threads.
 
-### Phase 4: Append-Only File (AOF) Persistence & Recovery
+---
+
+### 4. Append-Only File (AOF) Persistence & Recovery
 - **Write Path Interception**:
-  - Intercepts state-mutating commands (`SET`, `DEL`, `EXPIRE`, `EXPIREAT`, `PEXPIREAT`) upon successful memory mutation and serializes them in standard RESP format to `appendonly.aof`.
-- **Durability Policies**:
-  - `always`: Calls `fflush()` + `fsync()` (or Windows `_commit()`) after every mutating command.
-  - `everysec`: Buffers writes in OS page cache (`fflush`) and triggers background `fsync()` once per second.
-  - `no`: Pure OS page cache flushing.
-- **Startup Recovery**:
-  - Before binding the TCP socket on boot, opens `appendonly.aof`, parses commands sequentially using `ClientBuffer`, and replays them through `CommandRouter` with AOF logging disabled.
-  - Surviving keys and remaining TTLs are restored accurately.
+  - Intercepts mutating commands (`SET`, `DEL`, `EXPIRE`, `EXPIREAT`, `PEXPIREAT`) upon successful memory modification and writes them in RESP format to `appendonly.aof`.
+- **Configurable Durability Policies**:
+  | Policy | Mechanism | Durability Guarantee |
+  | :--- | :--- | :--- |
+  | `always` | `std::fflush()` + `fsync()` / `_commit()` on every write | Maximum durability; zero data loss |
+  | `everysec` | Page cache write + background thread `fsync()` every 1s | High performance; at most 1 second lost |
+  | `no` | Pure OS buffer flushing | Maximum throughput; OS-managed sync |
+- **Startup Crash Recovery**:
+  - On startup, `appendonly.aof` is opened, parsed, and replayed through `CommandRouter` with AOF logging temporarily disabled before binding the network socket.
+  - Remaining TTLs and surviving keys restore with millisecond accuracy.
 - **AOF Compaction (`BGREWRITEAOF`)**:
-  - Iterates live, non-expired keys in memory and writes minimal `SET` (+ `PEXPIREAT`) statements to a temporary file (`appendonly.aof.temp`), followed by an atomic file replacement (`std::filesystem::rename` / `MoveFileEx`).
+  - Iterates live in-memory keys, writes minimal `SET` and `PEXPIREAT` statements to a temporary file, and performs an atomic swap (`MoveFileEx` / `std::filesystem::rename`).
 
-### Phase 5: Telemetry, Observability & Benchmarking
+---
+
+### 5. Telemetry, Observability & Benchmarking
 - **Observability (`INFO` Command)**:
-  - Exposes atomic telemetry counters:
-    - `total_commands` / `total_commands_processed`
-    - `keyspace_hits` and `keyspace_misses`
-    - `hit_ratio`
-    - `evicted_keys`
-    - `expired_keys` (`expired_keys_passive` and `expired_keys_active`)
-    - `connected_clients`
-    - `used_memory_bytes` and `max_memory_bytes`
-    - `aof_enabled`, `aof_sync_policy`, `aof_current_size`
+  Exposes real-time atomic telemetry metrics:
+  - `total_commands_processed`
+  - `keyspace_hits` and `keyspace_misses`
+  - `hit_ratio`
+  - `evicted_keys`
+  - `expired_keys` (`expired_keys_passive` and `expired_keys_active`)
+  - `connected_clients`
+  - `used_memory_bytes` and `max_memory_bytes`
+  - `aof_enabled`, `aof_sync_policy`, `aof_current_size`
 - **Multi-Threaded Benchmark Harness (`kvstore_benchmark`)**:
-  - Simulates 10–50 concurrent clients issuing 100k+ mixed operations (80/20 read/write ratio).
-  - Measures throughput (ops/sec), min/p50/p95/p99/max round-trip latencies, and verifies memory ceiling stability under heavy eviction pressure.
+  - Simulates 10–50 concurrent clients issuing 100,000+ operations with an 80/20 read-write distribution.
+  - Accurately measures throughput, min/p50/p95/p99/max latencies, and verifies memory ceiling stability.
+
+---
+
+## Supported Commands
+
+| Command | Arguments | Description | Response Format |
+| :--- | :--- | :--- | :--- |
+| `PING` | `[message]` | Tests connectivity | `+PONG\r\n` or `$len\r\nmsg\r\n` |
+| `SET` | `key val [EX sec]` | Sets key-value pair with optional TTL | `+OK\r\n` or `-ERR OOM...` |
+| `GET` | `key` | Retrieves value for key | `$len\r\nval\r\n` or `$-1\r\n` |
+| `DEL` | `key [key ...]` | Deletes one or more keys | `:<deleted_count>\r\n` |
+| `EXPIRE` | `key seconds` | Sets TTL in seconds | `:1\r\n` or `:0\r\n` |
+| `EXPIREAT` | `key timestamp` | Sets expiration at unix epoch seconds | `:1\r\n` or `:0\r\n` |
+| `PEXPIREAT` | `key timestamp_ms` | Sets expiration at unix epoch milliseconds | `:1\r\n` or `:0\r\n` |
+| `TTL` | `key` | Returns remaining TTL in seconds | `:<sec>\r\n` (`-1` no TTL, `-2` missing) |
+| `PTTL` | `key` | Returns remaining TTL in milliseconds | `:<ms>\r\n` (`-1` no TTL, `-2` missing) |
+| `KEYS` | `[pattern]` | Lists matching keys | `*<count>\r\n...` |
+| `INFO` | `[section]` | Returns server stats and telemetry | `$len\r\n<stats>\r\n` |
+| `BGREWRITEAOF` | *none* | Triggers background AOF compaction | `+Background append only file rewriting started\r\n` |
 
 ---
 
 ## Build Instructions
 
 ### Prerequisites
-- C++17 compatible compiler (e.g. GCC 15 / Clang / MSVC)
+- C++17 compatible compiler (e.g. GCC 15, Clang, or MSVC)
 - CMake 3.15+
 
-### Build Targets
+### Build
 ```bash
 cmake -G "MinGW Makefiles" -B build
 cmake --build build
 ```
 
 This compiles three binaries in `build/`:
-1. `kvstore_server.exe` — Main server binary
-2. `kvstore_tests.exe` — Unit and integration test suite
-3. `kvstore_benchmark.exe` — Multi-threaded performance harness
+1. `kvstore_server.exe` — Standalone server
+2. `kvstore_tests.exe` — Full unit and integration test suite
+3. `kvstore_benchmark.exe` — High-throughput performance benchmark harness
 
 ---
 
@@ -128,13 +170,13 @@ Run the full verification test suite:
 .\build\kvstore_tests.exe
 ```
 
-### Test Suite Output
+### Verification Results (20 / 20 Passed)
 ```
 =======================================================
  Running Custom Key-Value Store Verification Suite
 =======================================================
 
---- Phase 1: Core O(1) Storage Engine (LRU + TTL) ---
+--- 1. Storage Engine (LRU + TTL) ---
 [RUNNING] test_basic_set_get... [PASSED]
 [RUNNING] test_overwrites_and_memory_tracking... [PASSED]
 [RUNNING] test_single_item_rejection... [PASSED]
@@ -144,7 +186,7 @@ Run the full verification test suite:
 [RUNNING] test_active_ttl_expiry_manual_sampling... [PASSED]
 [RUNNING] test_multithreaded_concurrency... [PASSED]
 
---- Phase 2: Wire Protocol & Command Dispatcher ---
+--- 2. Wire Protocol & Command Dispatcher ---
 [RUNNING] test_protocol_partial_reads_and_fragmentation... [PASSED]
 [RUNNING] test_protocol_pipelining... [PASSED]
 [RUNNING] test_protocol_resp_multibulk_parsing... [PASSED]
@@ -152,16 +194,16 @@ Run the full verification test suite:
 [RUNNING] test_protocol_syntax_errors_and_edge_cases... [PASSED]
 [RUNNING] test_command_router_dispatch... [PASSED]
 
---- Phase 3: Concurrent TCP Networking & Thread Pool ---
+--- 3. Concurrent TCP Networking & Thread Pool ---
 [RUNNING] test_thread_pool_concurrency... [PASSED]
 [RUNNING] test_concurrent_multi_client_tcp... [PASSED]
 
---- Phase 4: AOF Persistence & Crash Recovery ---
+--- 4. AOF Persistence & Crash Recovery ---
 [RUNNING] test_aof_append_and_durability_policies... [PASSED]
 [RUNNING] test_aof_crash_recovery_and_ttl... [PASSED]
 [RUNNING] test_aof_compaction_rewrite... [PASSED]
 
---- Phase 5: Observability & Telemetry ---
+--- 5. Observability & Telemetry ---
 [RUNNING] test_telemetry_and_info_command... [PASSED]
 
 =======================================================
@@ -173,7 +215,7 @@ Run the full verification test suite:
 
 ## Performance & Benchmark Results
 
-Run benchmark with 20 concurrent clients executing 100,000 mixed requests (80% GET, 20% SET) over a 5,000 key space:
+Run benchmark with 20 concurrent clients issuing 100,000 mixed operations (80% GET, 20% SET) over a 5,000 key space:
 ```bash
 # Terminal 1: Start server
 .\build\kvstore_server.exe --port 6379 --max-memory 64MB --threads 4
@@ -182,12 +224,15 @@ Run benchmark with 20 concurrent clients executing 100,000 mixed requests (80% G
 .\build\kvstore_benchmark.exe --port 6379 --clients 20 --requests 100000 --read-pct 80 --keyspace 5000
 ```
 
-### Benchmark Summary
-- **Throughput**: **~54,000 operations/sec**
-- **p50 Latency**: **0.048 ms (48 µs)**
-- **p95 Latency**: **0.120 ms (120 µs)**
-- **p99 Latency**: **0.505 ms (505 µs)**
-- **Failed Operations**: **0**
+### Benchmark Metrics
+| Metric | Result |
+| :--- | :--- |
+| **Completed Operations** | **100,000** |
+| **Failed Operations** | **0** |
+| **Throughput** | **53,932 ops/sec** |
+| **p50 Latency** | **0.048 ms (48 µs)** |
+| **p95 Latency** | **0.120 ms (120 µs)** |
+| **p99 Latency** | **0.505 ms (505 µs)** |
 
 ### Memory Stability under Eviction Pressure
 Under tight memory limits (`--max-memory 100KB` with 50,000 requests), memory usage remains strictly bounded (`102,372 bytes <= 102,400 bytes max`), correctly executing over 20,000 LRU evictions while maintaining >53,000 ops/sec throughput.

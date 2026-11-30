@@ -51,7 +51,7 @@ static int g_tests_passed = 0;
     } while(0)
 
 // =========================================================================
-// PHASE 1 UNIT TESTS: Core O(1) Storage Engine (LRU + TTL)
+// Storage Engine Unit Tests: O(1) LRU & TTL
 // =========================================================================
 
 bool test_basic_set_get() {
@@ -219,7 +219,7 @@ bool test_multithreaded_concurrency() {
 }
 
 // =========================================================================
-// PHASE 2 UNIT TESTS: Wire Protocol & Command Dispatcher
+// Wire Protocol & Command Dispatcher Unit Tests
 // =========================================================================
 
 bool test_protocol_partial_reads_and_fragmentation() {
@@ -321,7 +321,7 @@ bool test_command_router_dispatch() {
 }
 
 // =========================================================================
-// PHASE 3 UNIT TESTS: Concurrent TCP Networking Layer & Thread Pool
+// Concurrent TCP Networking & Thread Pool Unit Tests
 // =========================================================================
 
 bool test_thread_pool_concurrency() {
@@ -411,7 +411,7 @@ bool test_concurrent_multi_client_tcp() {
 }
 
 // =========================================================================
-// PHASE 4 UNIT TESTS: Append-Only File (AOF) Persistence & Recovery
+// Append-Only File (AOF) Persistence & Recovery Unit Tests
 // =========================================================================
 
 bool test_aof_append_and_durability_policies() {
@@ -547,7 +547,7 @@ bool test_aof_compaction_rewrite() {
 }
 
 // =========================================================================
-// PHASE 5 UNIT TESTS: Observability, Telemetry & INFO Command
+// Observability, Telemetry & INFO Unit Tests
 // =========================================================================
 
 bool test_telemetry_and_info_command() {
@@ -590,7 +590,7 @@ int main() {
     std::cout << " Running Custom Key-Value Store Verification Suite\n";
     std::cout << "=======================================================\n\n";
 
-    std::cout << "--- Phase 1: Core O(1) Storage Engine (LRU + TTL) ---\n";
+    std::cout << "--- 1. Storage Engine (LRU + TTL) ---\n";
     RUN_TEST(test_basic_set_get);
     RUN_TEST(test_overwrites_and_memory_tracking);
     RUN_TEST(test_single_item_rejection);
@@ -600,7 +600,7 @@ int main() {
     RUN_TEST(test_active_ttl_expiry_manual_sampling);
     RUN_TEST(test_multithreaded_concurrency);
 
-    std::cout << "\n--- Phase 2: Wire Protocol & Command Dispatcher ---\n";
+    std::cout << "\n--- 2. Wire Protocol & Command Dispatcher ---\n";
     RUN_TEST(test_protocol_partial_reads_and_fragmentation);
     RUN_TEST(test_protocol_pipelining);
     RUN_TEST(test_protocol_resp_multibulk_parsing);
@@ -608,16 +608,16 @@ int main() {
     RUN_TEST(test_protocol_syntax_errors_and_edge_cases);
     RUN_TEST(test_command_router_dispatch);
 
-    std::cout << "\n--- Phase 3: Concurrent TCP Networking & Thread Pool ---\n";
+    std::cout << "\n--- 3. Concurrent TCP Networking & Thread Pool ---\n";
     RUN_TEST(test_thread_pool_concurrency);
     RUN_TEST(test_concurrent_multi_client_tcp);
 
-    std::cout << "\n--- Phase 4: AOF Persistence & Crash Recovery ---\n";
+    std::cout << "\n--- 4. AOF Persistence & Crash Recovery ---\n";
     RUN_TEST(test_aof_append_and_durability_policies);
     RUN_TEST(test_aof_crash_recovery_and_ttl);
     RUN_TEST(test_aof_compaction_rewrite);
 
-    std::cout << "\n--- Phase 5: Observability & Telemetry ---\n";
+    std::cout << "\n--- 5. Observability & Telemetry ---\n";
     RUN_TEST(test_telemetry_and_info_command);
 
     std::cout << "\n=======================================================\n";
