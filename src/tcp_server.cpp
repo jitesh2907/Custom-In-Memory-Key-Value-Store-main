@@ -5,12 +5,31 @@
 
 namespace kvstore {
 
-TcpServer::TcpServer(StorageEngine& engine, int port, const std::string& host)
-    : engine_(engine), port_(port), host_(host) {
+TcpServer::TcpServer(StorageEngine& engine, 
+                     AofManager* aof,
+                     int port, 
+                     const std::string& host,
+                     size_t thread_pool_size)
+    : engine_(engine), 
+      aof_(aof),
+      port_(port), 
+      host_(host),
+      thread_pool_(thread_pool_size, 2048) {
 }
 
 TcpServer::~TcpServer() {
     stop();
+}
+
+bool TcpServer::set_nonblocking(socket_t sock) {
+#ifdef _WIN32
+    u_long mode = 1;
+    return ioctlsocket(sock, FIONBIO, &mode) == 0;
+#else
+    int flags = fcntl(sock, F_GETFL, 0);
+    if (flags == -1) return false;
+    return fcntl(sock, F_SETFL, flags | O_NONBLOCK) == 0;
+#endif
 }
 
 bool TcpServer::init_sockets() {
@@ -18,7 +37,7 @@ bool TcpServer::init_sockets() {
     WSADATA wsaData;
     int res = WSAStartup(MAKEWORD(2, 2), &wsaData);
     if (res != 0) {
-        std::cerr << "WSAStartup failed with error: " << res << std::endl;
+        std::cerr << "[TcpServer] WSAStartup failed with error: " << res << std::endl;
         return false;
     }
 #endif
@@ -43,7 +62,7 @@ bool TcpServer::start(bool non_blocking) {
 
     listen_sock_ = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (listen_sock_ == INVALID_SOCKET_HANDLE) {
-        std::cerr << "Failed to create socket." << std::endl;
+        std::cerr << "[TcpServer] Failed to create socket." << std::endl;
         cleanup_sockets();
         running_ = false;
         return false;
@@ -64,7 +83,7 @@ bool TcpServer::start(bool non_blocking) {
     }
 
     if (bind(listen_sock_, (struct sockaddr*)&server_addr, sizeof(server_addr)) == SOCKET_ERROR_CODE) {
-        std::cerr << "Failed to bind socket on " << host_ << ":" << port_ << std::endl;
+        std::cerr << "[TcpServer] Failed to bind socket on " << host_ << ":" << port_ << std::endl;
         closesocket(listen_sock_);
         listen_sock_ = INVALID_SOCKET_HANDLE;
         cleanup_sockets();
@@ -73,7 +92,7 @@ bool TcpServer::start(bool non_blocking) {
     }
 
     if (listen(listen_sock_, SOMAXCONN) == SOCKET_ERROR_CODE) {
-        std::cerr << "Failed to listen on socket." << std::endl;
+        std::cerr << "[TcpServer] Failed to listen on socket." << std::endl;
         closesocket(listen_sock_);
         listen_sock_ = INVALID_SOCKET_HANDLE;
         cleanup_sockets();
@@ -81,7 +100,11 @@ bool TcpServer::start(bool non_blocking) {
         return false;
     }
 
-    std::cout << "[TcpServer] Listening on " << host_ << ":" << port_ << std::endl;
+    // Set non-blocking on listening socket
+    set_nonblocking(listen_sock_);
+
+    std::cout << "[TcpServer] Listening on " << host_ << ":" << port_ 
+              << " (Thread Pool: " << thread_pool_.worker_count() << " workers)" << std::endl;
 
     if (non_blocking) {
         accept_thread_ = std::thread(&TcpServer::accept_loop, this);
@@ -97,57 +120,83 @@ void TcpServer::stop() {
         return;
     }
 
+    // 1. Close listen socket
     if (listen_sock_ != INVALID_SOCKET_HANDLE) {
         socket_t s = listen_sock_;
         listen_sock_ = INVALID_SOCKET_HANDLE;
         closesocket(s);
     }
 
+    // 2. Shut down active client sockets to unblock pending recv()
+    {
+        std::lock_guard<std::mutex> lock(clients_mutex_);
+        for (socket_t sock : active_clients_) {
+            shutdown(sock, SHUTDOWN_BOTH);
+            closesocket(sock);
+        }
+        active_clients_.clear();
+        connected_clients_ = 0;
+    }
+
+    // 3. Stop accept loop thread
     if (accept_thread_.joinable()) {
         accept_thread_.join();
     }
 
-    {
-        std::lock_guard<std::mutex> lock(client_threads_mutex_);
-        for (auto& th : client_threads_) {
-            if (th.joinable()) {
-                th.join();
-            }
-        }
-        client_threads_.clear();
-    }
+    // 4. Shutdown thread pool worker threads
+    thread_pool_.shutdown();
 
     cleanup_sockets();
-    std::cout << "[TcpServer] Server stopped." << std::endl;
+    std::cout << "[TcpServer] Server stopped cleanly." << std::endl;
 }
 
 void TcpServer::accept_loop() {
     while (running_) {
+        fd_set read_fds;
+        FD_ZERO(&read_fds);
+        FD_SET(listen_sock_, &read_fds);
+
+        timeval tv{0, 100000}; // 100ms timeout to poll running_ flag
+        int sel = select(static_cast<int>(listen_sock_ + 1), &read_fds, nullptr, nullptr, &tv);
+
+        if (!running_) {
+            break;
+        }
+
+        if (sel <= 0) {
+            continue; // timeout or error
+        }
+
         sockaddr_in client_addr{};
         socklen_t addr_len = sizeof(client_addr);
         socket_t client_sock = accept(listen_sock_, (struct sockaddr*)&client_addr, &addr_len);
 
         if (client_sock == INVALID_SOCKET_HANDLE) {
-            if (!running_) {
-                break;
-            }
             continue;
         }
 
-        std::lock_guard<std::mutex> lock(client_threads_mutex_);
-        // Clean up finished threads
-        client_threads_.erase(
-            std::remove_if(client_threads_.begin(), client_threads_.end(),
-                           [](std::thread& t) {
-                               if (t.joinable()) {
-                                   // Keep joinable threads for now or let them finish
-                                   return false;
-                               }
-                               return true;
-                           }),
-            client_threads_.end());
+        // Register client and submit session to ThreadPool
+        {
+            std::lock_guard<std::mutex> lock(clients_mutex_);
+            active_clients_.insert(client_sock);
+            connected_clients_++;
+        }
 
-        client_threads_.emplace_back(&TcpServer::handle_client, this, client_sock);
+        bool submitted = thread_pool_.submit([this, client_sock] {
+            handle_client(client_sock);
+        });
+
+        if (!submitted) {
+            // ThreadPool queue full (backpressure): close connection
+            {
+                std::lock_guard<std::mutex> lock(clients_mutex_);
+                active_clients_.erase(client_sock);
+                if (connected_clients_ > 0) connected_clients_--;
+            }
+            std::string err = "-ERR server overloaded\r\n";
+            send(client_sock, err.data(), static_cast<int>(err.size()), 0);
+            closesocket(client_sock);
+        }
     }
 }
 
@@ -156,9 +205,28 @@ void TcpServer::handle_client(socket_t client_sock) {
     char rx_buf[4096];
 
     while (running_) {
+        fd_set read_fds;
+        FD_ZERO(&read_fds);
+        FD_SET(client_sock, &read_fds);
+
+        timeval tv{0, 200000}; // 200ms timeout
+        int sel = select(static_cast<int>(client_sock + 1), &read_fds, nullptr, nullptr, &tv);
+
+        if (!running_) {
+            break;
+        }
+
+        if (sel < 0) {
+            break; // Socket error
+        }
+
+        if (sel == 0) {
+            continue; // Timeout, re-check running_
+        }
+
         int bytes = recv(client_sock, rx_buf, sizeof(rx_buf), 0);
         if (bytes <= 0) {
-            // Disconnected or socket closed
+            // Disconnected or closed
             break;
         }
 
@@ -168,7 +236,7 @@ void TcpServer::handle_client(socket_t client_sock) {
         for (const auto& res : results) {
             std::string tx_payload;
             if (res.status == ParseStatus::SUCCESS && res.command.has_value()) {
-                Response resp = CommandRouter::execute(*res.command, engine_);
+                Response resp = CommandRouter::execute(*res.command, engine_, aof_, connected_clients_.load());
                 tx_payload = resp.serialize();
             } else if (res.status == ParseStatus::SYNTAX_ERROR) {
                 Response resp = Response::error(res.error_message);
@@ -178,7 +246,7 @@ void TcpServer::handle_client(socket_t client_sock) {
             if (!tx_payload.empty()) {
                 int total_sent = 0;
                 int to_send = static_cast<int>(tx_payload.size());
-                while (total_sent < to_send) {
+                while (total_sent < to_send && running_) {
                     int sent = send(client_sock, tx_payload.data() + total_sent, to_send - total_sent, 0);
                     if (sent <= 0) {
                         break;
@@ -186,6 +254,15 @@ void TcpServer::handle_client(socket_t client_sock) {
                     total_sent += sent;
                 }
             }
+        }
+    }
+
+    // Cleanup client on disconnect
+    {
+        std::lock_guard<std::mutex> lock(clients_mutex_);
+        active_clients_.erase(client_sock);
+        if (connected_clients_ > 0) {
+            connected_clients_--;
         }
     }
 

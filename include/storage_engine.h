@@ -25,11 +25,23 @@ struct EngineStats {
     size_t current_bytes{0};
     size_t max_bytes{0};
     size_t key_count{0};
+    uint64_t total_commands{0};
     uint64_t hits{0};
     uint64_t misses{0};
     uint64_t evictions{0};
     uint64_t expired_passive{0};
     uint64_t expired_active{0};
+
+    double get_hit_ratio() const {
+        uint64_t total = hits + misses;
+        return (total == 0) ? 0.0 : static_cast<double>(hits) / static_cast<double>(total);
+    }
+};
+
+struct AofSnapshotEntry {
+    std::string key;
+    std::string value;
+    std::optional<int64_t> expires_at_epoch_ms;
 };
 
 class StorageEngine {
@@ -49,9 +61,18 @@ public:
     std::optional<std::string> get(const std::string& key);
     bool del(const std::string& key);
     bool expire(const std::string& key, int64_t seconds);
+    bool expireat(const std::string& key, int64_t epoch_sec);
+    bool pexpireat(const std::string& key, int64_t epoch_ms);
     int64_t ttl(const std::string& key);
+    int64_t pttl(const std::string& key);
     std::vector<std::string> keys();
     void clear();
+
+    // Snapshot for AOF compaction
+    std::vector<AofSnapshotEntry> get_snapshot_for_aof();
+
+    // Command telemetry
+    void increment_commands();
 
     // Active expiration sampling (can be called manually or by background worker)
     size_t purge_expired(size_t sample_size);

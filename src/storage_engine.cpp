@@ -142,6 +142,41 @@ bool StorageEngine::expire(const std::string& key, int64_t seconds) {
     return true;
 }
 
+bool StorageEngine::expireat(const std::string& key, int64_t epoch_sec) {
+    return pexpireat(key, epoch_sec * 1000);
+}
+
+bool StorageEngine::pexpireat(const std::string& key, int64_t epoch_ms) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    auto it = index_.find(key);
+    if (it == index_.end()) {
+        return false;
+    }
+
+    auto list_it = it->second;
+    auto now = std::chrono::steady_clock::now();
+
+    if (is_expired(list_it->expires_at, now)) {
+        erase_entry(list_it);
+        stats_.expired_passive++;
+        return false;
+    }
+
+    auto now_epoch_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    int64_t diff_ms = epoch_ms - now_epoch_ms;
+
+    if (diff_ms <= 0) {
+        erase_entry(list_it);
+        stats_.expired_passive++;
+        return true;
+    }
+
+    list_it->expires_at = now + std::chrono::milliseconds(diff_ms);
+    return true;
+}
+
 int64_t StorageEngine::ttl(const std::string& key) {
     std::lock_guard<std::mutex> lock(mutex_);
 
@@ -165,6 +200,66 @@ int64_t StorageEngine::ttl(const std::string& key) {
 
     auto diff = std::chrono::duration_cast<std::chrono::seconds>(*list_it->expires_at - now).count();
     return (diff >= 0) ? diff : 0;
+}
+
+int64_t StorageEngine::pttl(const std::string& key) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    auto it = index_.find(key);
+    if (it == index_.end()) {
+        return -2;
+    }
+
+    auto list_it = it->second;
+    auto now = std::chrono::steady_clock::now();
+
+    if (is_expired(list_it->expires_at, now)) {
+        erase_entry(list_it);
+        stats_.expired_passive++;
+        return -2;
+    }
+
+    if (!list_it->expires_at.has_value()) {
+        return -1;
+    }
+
+    auto diff = std::chrono::duration_cast<std::chrono::milliseconds>(*list_it->expires_at - now).count();
+    return (diff >= 0) ? diff : 0;
+}
+
+std::vector<AofSnapshotEntry> StorageEngine::get_snapshot_for_aof() {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    auto now_steady = std::chrono::steady_clock::now();
+    auto now_epoch_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+
+    std::vector<AofSnapshotEntry> snapshot;
+    snapshot.reserve(lru_list_.size());
+
+    for (const auto& entry : lru_list_) {
+        if (is_expired(entry.expires_at, now_steady)) {
+            continue;
+        }
+
+        std::optional<int64_t> expiry_epoch_ms = std::nullopt;
+        if (entry.expires_at.has_value()) {
+            auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(*entry.expires_at - now_steady).count();
+            if (rem_ms <= 0) {
+                continue;
+            }
+            expiry_epoch_ms = now_epoch_ms + rem_ms;
+        }
+
+        snapshot.push_back({entry.key, entry.value, expiry_epoch_ms});
+    }
+
+    return snapshot;
+}
+
+void StorageEngine::increment_commands() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    stats_.total_commands++;
 }
 
 std::vector<std::string> StorageEngine::keys() {
