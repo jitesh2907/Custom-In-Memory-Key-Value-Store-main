@@ -1,6 +1,7 @@
 # Custom In-Memory Key-Value Store
 
 <p align="center">
+  <a href="https://github.com/jitesh2907"><img src="https://img.shields.io/badge/Author-jitesh2907-blueviolet.svg?style=for-the-badge&logo=github" alt="Author" /></a>
   <img src="https://img.shields.io/badge/C%2B%2B-17-blue.svg?style=for-the-badge&logo=c%2B%2B" alt="C++17" />
   <img src="https://img.shields.io/badge/Protocol-RESP--Lite-red.svg?style=for-the-badge" alt="RESP" />
   <img src="https://img.shields.io/badge/Throughput-54k%2B%20ops%2Fsec-success.svg?style=for-the-badge" alt="Throughput" />
@@ -252,3 +253,23 @@ Under tight memory limits (`--max-memory 100KB` with 50,000 requests), memory us
   --aof-file <path>             AOF file path (default: appendonly.aof)
   --aof-policy <always|everysec|no> Durability fsync policy (default: everysec)
 ```
+
+---
+
+## 👥 Author & Contributors
+
+<div align="center">
+
+| [<img src="https://github.com/jitesh2907.png" width="100px;" alt="jitesh2907"/><br /><sub><b>jitesh2907</b></sub>](https://github.com/jitesh2907)<br />🚀 Creator & Lead Maintainer |
+| :---: |
+
+**GitHub Profile**: [@jitesh2907](https://github.com/jitesh2907)  
+**Project Repository**: [Custom-In-Memory-Key-Value-Store-main](https://github.com/jitesh2907/Custom-In-Memory-Key-Value-Store-main)
+
+</div>
+
+---
+
+## 📄 License
+
+This project is licensed under the MIT License — see the [LICENSE](LICENSE) file for details.
